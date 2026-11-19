@@ -120,16 +120,19 @@ int main(int argc, char **argv)
     uint32_t count = 0;
 
     while (g_run) {
-        uint8_t status = 0;
+        /*
+         * Read the latest sample registers every loop. We used to gate on the
+         * data-ready status bits, but those only update once the data-ready
+         * interrupt is enabled in the sensor (which this bring-up test never
+         * does), so the reads were silently skipped and values stayed zero.
+         * Polling at ~100 Hz against a 100 Hz ODR means the odd sample may
+         * repeat or be skipped; fine for bring-up.
+         */
+        int8_t arslt = bmi08a_get_data(&accel, &dev);
+        int8_t grslt = bmi08g_get_data(&gyro, &dev);
 
-        if (bmi08a_get_data_int_status(&status, &dev) == BMI08_OK &&
-            (status & BMI08_ACCEL_DATA_READY_INT)) {
-            bmi08a_get_data(&accel, &dev);
-        }
-
-        if (bmi08g_get_data_int_status(&status, &dev) == BMI08_OK &&
-            (status & BMI08_GYRO_DATA_READY_INT)) {
-            bmi08g_get_data(&gyro, &dev);
+        if (arslt != BMI08_OK || grslt != BMI08_OK) {
+            fprintf(stderr, "read error: accel %d, gyro %d\n", arslt, grslt);
         }
 
         float ax = lsb_to_mps2(accel.x, ACCEL_RANGE_G);
