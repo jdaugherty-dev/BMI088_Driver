@@ -43,9 +43,17 @@ int main(void)
      * real chip-ID only shows up starting on the second read. This matches
      * what bmi08a_init() itself does internally.
      */
-    rpi_bmi08x_spi_read(reg, &chip_id, 1, &accel_cs);
-    int accel_rslt = rpi_bmi08x_spi_read(reg, &chip_id, 1, &accel_cs);
-    printf("accel chip id register: 0x%02X (read status %d, expect 0x1E)\n", chip_id, accel_rslt);
+    /*
+     * Accel SPI reads also return one dummy byte before the real data, so
+     * ask for 2 bytes and keep the second (the Bosch API does the same via
+     * dev->dummy_byte). The gyro has no dummy byte.
+     */
+    uint8_t accel_buf[2] = { 0, 0 };
+    rpi_bmi08x_spi_read(reg, accel_buf, 2, &accel_cs);
+    int accel_rslt = rpi_bmi08x_spi_read(reg, accel_buf, 2, &accel_cs);
+    chip_id = accel_buf[1];
+    printf("accel chip id register: 0x%02X (dummy byte 0x%02X, read status %d, expect 0x1E)\n",
+           chip_id, accel_buf[0], accel_rslt);
 
     chip_id = 0;
     int gyro_rslt = rpi_bmi08x_spi_read(reg, &chip_id, 1, &gyro_cs);
