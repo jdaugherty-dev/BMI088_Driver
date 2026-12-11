@@ -44,8 +44,21 @@ COMPLEMENTARY_ALPHA = 0.98  # weight toward gyro-integrated angle vs. accel tilt
 # sqrt(2*g*tol)) can still get misclassified as stationary and have its
 # velocity zeroed. Fine for a demo; a real ZUPT would also look at variance
 # over a short window, not just one sample.
-STATIONARY_ACCEL_TOL = 0.15  # m/s^2 around 1g to call it "not accelerating"
-STATIONARY_GYRO_TOL = 3.0  # deg/s
+STATIONARY_ACCEL_TOL = 0.3  # m/s^2 around *measured* 1g to call it "not accelerating"
+STATIONARY_GYRO_TOL = 2.0  # deg/s, after gyro bias is subtracted
+
+# Startup calibration: hold the board still for CAL_SAMPLES packets (~1 s at 100 Hz).
+# We measure the gyro's at-rest offset (bias) and the accelerometer's actual reading
+# of gravity, since real sensors are never exactly 0 dps / 9.80665 m/s^2 at rest.
+# Anti-drift leaks (a demo hack, not real correction): velocity decays toward 0 with
+# this time constant so a bias can't make position run away, and position slowly
+# leaks back toward the origin. Raise the taus for less damping, or use float("inf")
+# to turn a leak off.
+VELOCITY_DECAY_TAU = 1.0  # seconds
+POSITION_DECAY_TAU = 15.0  # seconds
+
+CAL_SAMPLES = 100
+CAL_MOVING_GYRO_TOL = 15.0  # deg/s raw; bigger than this restarts the calibration window
 
 
 class ImuState:
@@ -61,12 +74,19 @@ class ImuState:
         self.last_t_us = None
         self.last_rx_wall = 0.0
         self.packet_count = 0
+        self.gyro_bias = np.zeros(3)
+        self.gravity = GRAVITY
+        self.calibrating = True
+        self.cal_buf = []
 
     def reset(self):
+        """Zero everything and re-run the calibration (keep the board still!)."""
         with self.lock:
             self.roll = self.pitch = self.yaw = 0.0
             self.pos[:] = 0.0
             self.vel[:] = 0.0
+            self.calibrating = True
+            self.cal_buf = []
 
     def snapshot(self):
         with self.lock:
@@ -79,6 +99,8 @@ class ImuState:
                 "gyro": self.gyro.copy(),
                 "last_rx_wall": self.last_rx_wall,
                 "packet_count": self.packet_count,
+                "calibrating": self.calibrating,
+                "cal_progress": len(self.cal_buf) / CAL_SAMPLES,
             }
 
 
@@ -113,10 +135,36 @@ def update_state(state, seq, t_us, ax, ay, az, gx, gy, gz):
         if dt <= 0 or dt > 0.5:
             return  # stale/out-of-order/garbled packet -- skip this integration step
 
+        if state.calibrating:
+            if math.sqrt(gx * gx + gy * gy + gz * gz) > CAL_MOVING_GYRO_TOL:
+                state.cal_buf.clear()  # board is being moved: start the window over
+            else:
+                state.cal_buf.append((ax, ay, az, gx, gy, gz))
+
+            if len(state.cal_buf) >= CAL_SAMPLES:
+                mean = np.mean(state.cal_buf, axis=0)
+                state.gyro_bias[:] = mean[3:]
+                state.gravity = float(np.linalg.norm(mean[:3]))
+                # Start with the tilt already correct instead of slowly converging.
+                state.roll = math.degrees(math.atan2(mean[1], mean[2]))
+                state.pitch = math.degrees(math.atan2(-mean[0], math.hypot(mean[1], mean[2])))
+                state.yaw = 0.0
+                state.pos[:] = 0.0
+                state.vel[:] = 0.0
+                state.calibrating = False
+                print(f"calibrated: gyro bias {state.gyro_bias} dps, gravity {state.gravity:.3f} m/s^2")
+            return
+
+        # Remove the at-rest gyro offset measured during calibration.
+        gx, gy, gz = gx - state.gyro_bias[0], gy - state.gyro_bias[1], gz - state.gyro_bias[2]
+
         # Gyro-integrated angle (drifts slowly; accurate short-term).
         roll_gyro = state.roll + gx * dt
         pitch_gyro = state.pitch + gy * dt
-        state.yaw += gz * dt  # no accel/mag correction possible for yaw
+        gyro_mag = math.sqrt(gx * gx + gy * gy + gz * gz)
+        gyro_still = gyro_mag < STATIONARY_GYRO_TOL
+        if not gyro_still:  # deadband: don't integrate leftover noise while sitting still
+            state.yaw += gz * dt  # no accel/mag correction possible for yaw
 
         # Accel-derived tilt (accurate long-term only while roughly static;
         # noisy/wrong under real acceleration, which is why we blend it in
@@ -133,18 +181,19 @@ def update_state(state, seq, t_us, ax, ay, az, gx, gy, gz):
         # will still drift during real motion -- there's nothing absolute
         # (GPS/vision/mag) to anchor it to.
         accel_mag = math.sqrt(ax * ax + ay * ay + az * az)
-        gyro_mag = math.sqrt(gx * gx + gy * gy + gz * gz)
-        stationary = abs(accel_mag - GRAVITY) < STATIONARY_ACCEL_TOL and gyro_mag < STATIONARY_GYRO_TOL
+        stationary = abs(accel_mag - state.gravity) < STATIONARY_ACCEL_TOL and gyro_still
 
         if stationary:
             state.vel[:] = 0.0
         else:
             r_mat = rotation_matrix(state.roll, state.pitch, state.yaw)
             accel_world = r_mat @ np.array([ax, ay, az])
-            accel_world[2] -= GRAVITY
+            accel_world[2] -= state.gravity
             state.vel += accel_world * dt
+            state.vel *= math.exp(-dt / VELOCITY_DECAY_TAU)
 
         state.pos += state.vel * dt
+        state.pos *= math.exp(-dt / POSITION_DECAY_TAU)
 
 
 def udp_receiver_thread(sock, state, stop_event):
@@ -203,7 +252,13 @@ def main():
         stale = snap["packet_count"] == 0 or (time.time() - snap["last_rx_wall"]) > 1.0
 
         ax3d.cla()
-        ax3d.set_title("waiting for data..." if stale else f"packets received: {snap['packet_count']}")
+        if stale:
+            title = "waiting for data..."
+        elif snap["calibrating"]:
+            title = f"CALIBRATING -- keep the board still ({snap['cal_progress']:.0%})"
+        else:
+            title = f"packets received: {snap['packet_count']}"
+        ax3d.set_title(title)
         ax3d.set_xlim(origin[0] - pos_range, origin[0] + pos_range)
         ax3d.set_ylim(origin[1] - pos_range, origin[1] + pos_range)
         ax3d.set_zlim(origin[2] - pos_range, origin[2] + pos_range)
